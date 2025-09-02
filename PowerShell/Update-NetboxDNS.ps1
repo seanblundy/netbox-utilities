@@ -29,7 +29,7 @@
       Documentation: https://github.com/peteeckel/netbox-plugin-dns/blob/main/docs/using_netbox_dns.md#validation-options
 
 .EXAMPLE
-    .\Sync-DnsToNetBox.ps1 -NetBoxUrl "https://netbox.seanblundy.com" -ApiToken (Read-Host "Token" -AsSecureString)
+    .\Sync-DnsToNetBox.ps1 -NetBoxUrl "https://netbox.example.com" -ApiToken (Read-Host "Token" -AsSecureString)
 
     # or set env var NETBOX_TOKEN and run without -ApiToken
     $env:NETBOX_TOKEN = "<token>"; .\Sync-DnsToNetBox.ps1
@@ -45,93 +45,20 @@ param(
     [Parameter()] [string[]] $ZoneInclude,
     [Parameter()] [string[]] $ZoneExclude,
     [Parameter()] [switch] $CreateMissingZones,
-    [Parameter()] [switch] $IgnoreCertErrors
+    [Parameter()] [bool] $IgnoreCertErrors
 )
 
-#region --- Setup & helpers ---
-if ($IgnoreCertErrors) {
-    try {
-        add-type @"
-using System.Net;
-using System.Security.Cryptography.X509Certificates;
-public class TrustAllCertsPolicy : ICertificatePolicy {
-    public bool CheckValidationResult(
-        ServicePoint srvPoint, X509Certificate certificate, WebRequest request, int certificateProblem) { return true; }
-}
-"@
-        [System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCertsPolicy
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-    } catch {}
-}
+# Import Netbox Functions Module
+Import-Module (Join-Path $PSScriptRoot "NetboxFunctions.psm1") -ErrorAction Stop
 
-function Get-PlainToken {
-    param([string]$Token,[securestring]$SecureToken)
-    if ($Token) { return $Token }
-    if ($SecureToken) { return (New-Object System.Net.NetworkCredential("", $SecureToken)).Password }
-    if ($env:NETBOX_TOKEN) { return $env:NETBOX_TOKEN }
-    throw "No API token provided. Pass -ApiToken <string> or set NETBOX_TOKEN env var."
-}
+#region --- Setup & helpers ---
 
 $script:NetBoxToken = Get-PlainToken -Token $ApiToken -SecureToken $null 2>$null
-
-function New-ApiUri {
-    param([string]$Path,[hashtable]$Query)
-    $base = $NetBoxUrl.TrimEnd('/') + $Path
-    if ($Query -and $Query.Count) {
-        $qs = ($Query.GetEnumerator() | ForEach-Object { "{0}={1}" -f [uri]::EscapeDataString($_.Key), [uri]::EscapeDataString([string]$_.Value) }) -join '&'
-        return $base + "?" + $qs
-    }
-    return $base
-}
-
-function Invoke-NetBoxApi {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [ValidateSet('GET','POST','PATCH','DELETE')] [string] $Method,
-        [Parameter(Mandatory)] [string] $Path,
-        [hashtable] $Query,
-        [object] $Body
-    )
-    $uri = New-ApiUri -Path $Path -Query $Query
-    $headers = @{ "Authorization" = "Token $script:NetBoxToken"; "Accept"="application/json" }
-    $json = $null
-    if ($Body) {
-        $json = ($Body | ConvertTo-Json -Depth 6) ;
-        $headers["Content-Type"] = "application/json"
-    }
-    Write-Verbose "API $Method $uri"
-    if ($PSCmdlet.ShouldProcess($uri, "API $Method")) {
-        return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers -Body $json -ErrorAction Stop
-    }
-}
-
-function Get-NetBoxAllPages {
-    param([string]$Path,[hashtable]$Query)
-    $page = 1
-    $results = @()
-    do {
-        # PowerShell 5.1-compatible: build query without ternary
-        $q = @{ page = $page }
-        if ($null -ne $Query -and $Query.Count -gt 0) { $q += $Query }
-
-        $resp = Invoke-NetBoxApi -Method GET -Path $Path -Query $q
-
-        if ($resp.PSObject.Properties.Name -contains 'results') {
-            $results += $resp.results
-            if ($resp.count) { $count = [int]$resp.count } else { $count = $results.Count }
-        } else {
-            $results += $resp
-            $count = $results.Count
-        }
-        $page++
-    } while (($results.Count -lt $count) -and $resp.next)
-    return $results
-}
 
 
 function Get-NetBoxZoneId {
     param([string]$ZoneName)
-    $zones = Get-NetBoxAllPages -Path ($ApiBasePath.TrimEnd('/') + '/zones/') -Query @{ name = $ZoneName }
+    $zones = Get-NetBoxAllPages -NetBoxUrl $NetBoxUrl -ApiToken $script:NetBoxToken -Path ($ApiBasePath.TrimEnd('/') + '/zones/') -Query @{ name = $ZoneName } -IgnoreCertErrors:$IgnoreCertErrors
     return ($zones | Select-Object -First 1).id
 }
 
@@ -139,7 +66,7 @@ function Ensure-NetBoxZone {
     param([string]$ZoneName)
     $id = Get-NetBoxZoneId -ZoneName $ZoneName
     if (-not $id -and $CreateMissingZones) {
-        $created = Invoke-NetBoxApi -Method POST -Path ($ApiBasePath.TrimEnd('/') + '/zones/') -Body @{ name = $ZoneName }
+        $created = Invoke-NetBoxApi -Method POST -NetBoxUrl $NetBoxUrl -ApiToken $script:NetBoxToken -Path ($ApiBasePath.TrimEnd('/') + '/zones/') -Body @{ name = $ZoneName } -IgnoreCertErrors:$IgnoreCertErrors
         $id = $created.id
     }
     return $id
@@ -148,7 +75,7 @@ function Ensure-NetBoxZone {
 function Get-NetBoxRecordsByNameType {
     param([int]$ZoneId,[string]$Name,[string]$Type)
     $q = @{ zone_id = $ZoneId; name = $Name; type = $Type }
-    return Get-NetBoxAllPages -Path ($ApiBasePath.TrimEnd('/') + '/records/') -Query $q
+    return Get-NetBoxAllPages -NetBoxUrl $NetBoxUrl -ApiToken $script:NetBoxToken -Path ($ApiBasePath.TrimEnd('/') + '/records/') -Query $q -IgnoreCertErrors:$IgnoreCertErrors
 }
 
 function Normalize-RecordName {
@@ -246,7 +173,7 @@ foreach ($z in $zones) {
 }
 
 # Show preview & let the user pick what to push
-$selected = $preview | Sort-Object Zone, Name, Type, Value | Out-GridView -Title "DNS → NetBox Preview (select rows to sync)" -PassThru
+$selected = $preview | Sort-Object Zone, Name, Type, Value | Out-GridView -Title "DNS > NetBox Preview (select rows to sync)" -PassThru
 if (-not $selected) { Write-Host "No rows selected. Exiting."; return }
 
 #endregion
@@ -264,10 +191,10 @@ foreach ($row in $selected) {
 
     try {
         if ($row.ExistingId -and $row.Action -eq 'Update') {
-            Invoke-NetBoxApi -Method PATCH -Path ($ApiBasePath.TrimEnd('/') + "/records/$($row.ExistingId)/") -Body $payload | Out-Null
+            Invoke-NetBoxApi -Method PATCH -NetBoxUrl $NetBoxUrl -ApiToken $script:NetBoxToken -Path ($ApiBasePath.TrimEnd('/') + "/records/$($row.ExistingId)/") -Body $payload -IgnoreCertErrors:$IgnoreCertErrors | Out-Null
             $updated++
         } else {
-            Invoke-NetBoxApi -Method POST -Path ($ApiBasePath.TrimEnd('/') + '/records/') -Body $payload | Out-Null
+            Invoke-NetBoxApi -Method POST -NetBoxUrl $NetBoxUrl -ApiToken $script:NetBoxToken -Path ($ApiBasePath.TrimEnd('/') + '/records/') -Body $payload -IgnoreCertErrors:$IgnoreCertErrors | Out-Null
             $created++
         }
     } catch {
